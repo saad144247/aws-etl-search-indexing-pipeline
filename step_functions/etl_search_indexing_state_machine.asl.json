@@ -1,0 +1,205 @@
+{
+  "Comment": "AWS Step Functions workflow orchestrating Data Quality validation, AWS Glue transformation, and downstream PostgreSQL/DynamoDB/OpenSearch indexing with retry and DLQ handling.",
+  "StartAt": "ValidateRawDataQuality",
+  "States": {
+    "ValidateRawDataQuality": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "etl-data-quality-validator",
+        "Payload": {
+          "batch_id.$": "$.batch_id",
+          "raw_s3_bucket.$": "$.raw_s3_bucket",
+          "raw_s3_key.$": "$.raw_s3_key",
+          "max_null_ratio.$": "$.max_null_ratio"
+        }
+      },
+      "ResultPath": "$.quality_result",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["DataQualityError", "States.TaskFailed"],
+          "ResultPath": "$.error_info",
+          "Next": "SendToDeadLetterQueue"
+        }
+      ],
+      "Next": "EvaluateQualityGate"
+    },
+    "EvaluateQualityGate": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.quality_result.Payload.passed",
+          "BooleanEquals": true,
+          "Next": "RunGlueTransformationJob"
+        }
+      ],
+      "Default": "SendToDeadLetterQueue"
+    },
+    "RunGlueTransformationJob": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName.$": "$.glue_job_name",
+        "Arguments": {
+          "--INPUT_S3_PATH.$": "$.input_s3_path",
+          "--OUTPUT_S3_PATH.$": "$.output_s3_path",
+          "--BATCH_ID.$": "$.batch_id"
+        }
+      },
+      "ResultPath": "$.glue_result",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Glue.ConcurrentRunsExceededException",
+            "Glue.InternalServiceException",
+            "States.Timeout"
+          ],
+          "IntervalSeconds": 15,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error_info",
+          "Next": "SendToDeadLetterQueue"
+        }
+      ],
+      "Next": "IndexCuratedDocumentsParallel"
+    },
+    "IndexCuratedDocumentsParallel": {
+      "Type": "Parallel",
+      "ResultPath": "$.indexing_results",
+      "Branches": [
+        {
+          "StartAt": "UpsertPostgreSQLAnalytical",
+          "States": {
+            "UpsertPostgreSQLAnalytical": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "etl-postgres-upsert-loader",
+                "Payload": {
+                  "batch_id.$": "$.batch_id",
+                  "curated_s3_path.$": "$.output_s3_path"
+                }
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.AWSLambdaException",
+                    "States.TaskFailed"
+                  ],
+                  "IntervalSeconds": 5,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "UpsertDynamoDBMetadata",
+          "States": {
+            "UpsertDynamoDBMetadata": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "etl-dynamodb-upsert-loader",
+                "Payload": {
+                  "batch_id.$": "$.batch_id",
+                  "curated_s3_path.$": "$.output_s3_path"
+                }
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.AWSLambdaException",
+                    "States.TaskFailed"
+                  ],
+                  "IntervalSeconds": 5,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "BulkIndexOpenSearch",
+          "States": {
+            "BulkIndexOpenSearch": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "etl-opensearch-bulk-indexer",
+                "Payload": {
+                  "batch_id.$": "$.batch_id",
+                  "curated_s3_path.$": "$.output_s3_path",
+                  "dlq_s3_bucket.$": "$.dlq_s3_bucket"
+                }
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.AWSLambdaException",
+                    "States.TaskFailed"
+                  ],
+                  "IntervalSeconds": 5,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "End": true
+            }
+          }
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error_info",
+          "Next": "SendToDeadLetterQueue"
+        }
+      ],
+      "Next": "PipelineSucceeded"
+    },
+    "SendToDeadLetterQueue": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sqs:sendMessage",
+      "Parameters": {
+        "QueueUrl.$": "$.dlq_sqs_url",
+        "MessageBody.$": "States.JsonToString($)"
+      },
+      "ResultPath": "$.dlq_dispatch",
+      "Next": "PipelineFailedWithDLQ"
+    },
+    "PipelineFailedWithDLQ": {
+      "Type": "Fail",
+      "Error": "PipelineStageFailed",
+      "Cause": "Pipeline failed validation, transformation, or indexing; failure context routed to DLQ."
+    },
+    "PipelineSucceeded": {
+      "Type": "Succeed"
+    }
+  }
+}
